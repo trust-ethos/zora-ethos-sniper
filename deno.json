@@ -78,7 +78,6 @@
     "@zoralabs/coins-sdk": "npm:@zoralabs/coins-sdk@^0.2.9"
   },
   "compilerOptions": {
-    "allowJs": true,
     "lib": ["deno.window"],
     "strict": true
   }

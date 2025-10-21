@@ -163,7 +163,7 @@ export class ZoraListener {
           "0x74b670d628e152daa36ca95dda7cb0002d6ea7a37b55afe4593db7abd1515781", // Topic from user's example coin
         ];
         
-        const creatorCoinEvents = allLogs.filter(log => 
+        const creatorCoinEvents = allLogs.filter((log: Log) => 
           knownCreatorCoinTopics.includes(log.topics[0] || "")
         );
         
@@ -188,7 +188,7 @@ export class ZoraListener {
 
       // STRICT filtering: Only process events from AFTER bot startup
       const currentBlock = await this.publicClient.getBlockNumber();
-      const blockAge = Number(currentBlock - event.blockNumber);
+  let blockAge = Number(currentBlock - event.blockNumber);
       
       // Filter 1: Block must be newer than startup block
       if (event.blockNumber <= this.startupBlock) {
@@ -212,9 +212,9 @@ export class ZoraListener {
       }
 
       // Enhanced event analysis for debugging timing issues
-      const currentTime = Math.floor(Date.now() / 1000);
-      const eventAge = currentTime - eventTimestamp;
-      const blockAge = Number(currentBlock - event.blockNumber);
+  const currentTime = Math.floor(Date.now() / 1000);
+  const eventAge = currentTime - eventTimestamp;
+  blockAge = Number(currentBlock - event.blockNumber);
 
       log.warn(`🔍 EVENT ANALYSIS:`);
       log.warn(`   Token: ${event.coin}`);
