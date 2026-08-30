@@ -135,6 +135,9 @@ export class DexService {
           const { createTradeCall } = await import("@zoralabs/coins-sdk");
           const testQuote = await createTradeCall(tradeParameters);
           log.info(`   ✅ Quote successful: ${formatEther(BigInt(testQuote.call.value))} ETH (attempt ${attempt})`);
+          // Clear the recorded failure: a later attempt succeeded, so the post-loop
+          // check below must not abort a trade whose quote is actually valid.
+          lastQuoteError = null;
           break; // Success, exit retry loop
         } catch (quoteError) {
           lastQuoteError = quoteError instanceof Error ? quoteError : new Error(String(quoteError));
@@ -162,6 +165,19 @@ export class DexService {
         publicClient: this.publicClient,
         validateTransaction: true, // Keep validation enabled for safety
       });
+
+      // A mined-but-reverted transaction still produces a receipt. Without this check the
+      // caller would open a position for tokens it never received.
+      if (receipt.status === "reverted") {
+        log.error(`❌ Buy transaction reverted on-chain: ${receipt.transactionHash}`);
+        return {
+          success: false,
+          transactionHash: receipt.transactionHash,
+          amountIn: ethAmount.toString(),
+          gasUsed: receipt.gasUsed.toString(),
+          error: `Buy transaction reverted on-chain (tx ${receipt.transactionHash})`
+        };
+      }
 
       log.warn(`✅ Zora SDK trade successful!`);
       log.warn(`🔗 Transaction Hash: ${receipt.transactionHash}`);
@@ -272,6 +288,9 @@ export class DexService {
           const { createTradeCall } = await import("@zoralabs/coins-sdk");
           const testQuote = await createTradeCall(tradeParameters);
           log.info(`   ✅ Sell quote successful: ${formatEther(BigInt(testQuote.call.value || 0))} ETH expected (attempt ${attempt})`);
+          // Clear the recorded failure: a later attempt succeeded, so the post-loop
+          // check below must not abort a sell whose quote is actually valid.
+          lastQuoteError = null;
           break; // Success, exit retry loop
         } catch (quoteError) {
           lastQuoteError = quoteError instanceof Error ? quoteError : new Error(String(quoteError));
@@ -297,6 +316,19 @@ export class DexService {
         publicClient: this.publicClient,
         validateTransaction: true, // Keep validation enabled for safety
       });
+
+      // A mined-but-reverted sell still produces a receipt. Reporting it as a success would
+      // make the caller decrement the tracked position for tokens it still holds.
+      if (receipt.status === "reverted") {
+        log.error(`❌ Sell transaction reverted on-chain: ${receipt.transactionHash}`);
+        return {
+          success: false,
+          transactionHash: receipt.transactionHash,
+          amountIn: tokenAmount.toString(),
+          gasUsed: receipt.gasUsed.toString(),
+          error: `Sell transaction reverted on-chain (tx ${receipt.transactionHash})`
+        };
+      }
 
       log.warn(`✅ Zora SDK sell successful!`);
       log.warn(`🔗 Transaction Hash: ${receipt.transactionHash}`);

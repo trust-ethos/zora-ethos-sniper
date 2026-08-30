@@ -37,6 +37,8 @@ export class TradingBot {
   private activePositions: Map<string, TradePosition> = new Map();
   private positionHistory: TradePosition[] = [];
   private isMonitoring = false;
+  // True while checkPositions() is in flight; guards against overlapping interval ticks.
+  private isCheckingPositions = false;
   private dexService: DexService;
   private priceService: PriceService;
 
@@ -280,10 +282,23 @@ export class TradingBot {
         return;
       }
 
+      // Re-entrancy guard: checkPositions() performs network round trips (price quotes,
+      // sell transactions) that can easily outlast the monitoring interval. Without this
+      // guard a second tick would re-evaluate the same position while the first tick is
+      // still mid-sell, so the same ladder level could be sold twice before levelsHit is
+      // updated. Skipping overlapping ticks keeps sells idempotent per level.
+      if (this.isCheckingPositions) {
+        log.debug("⏭️  Skipping monitoring tick - previous position check still running");
+        return;
+      }
+      this.isCheckingPositions = true;
+
       try {
         await this.checkPositions();
       } catch (error) {
         log.error(`Position monitoring error: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        this.isCheckingPositions = false;
       }
     }, monitoringInterval);
 
@@ -342,6 +357,13 @@ export class TradingBot {
 
     // Remove closed positions
     positionsToClose.forEach(coinAddress => {
+      const closed = this.activePositions.get(coinAddress);
+      if (closed) {
+        // Stop-loss and time-limit exits previously deleted the position without recording
+        // it, so those trades never appeared in getStats()/win-rate or the simulation
+        // summary. Archiving here keeps the P&L history complete for every exit path.
+        this.positionHistory.push(closed);
+      }
       this.activePositions.delete(coinAddress);
     });
   }
@@ -445,6 +467,8 @@ export class TradingBot {
     position.exitPrice = currentPrice;
     position.exitTime = now;
     position.exitReason = "STOP_LOSS";
+    // Record P&L so the archived position contributes real numbers to getStats().
+    position.profitLoss = totalLoss;
     
     log.warn(`   📊 Final Loss: ${totalLoss.toFixed(2)}%`);
   }
@@ -467,30 +491,14 @@ export class TradingBot {
     position.exitPrice = currentPrice;
     position.exitTime = now;
     position.exitReason = "TIME_LIMIT";
+    // Record P&L so the archived position contributes real numbers to getStats().
+    position.profitLoss = ((currentPrice - position.entryPrice) / position.entryPrice) * 100;
   }
 
-  private checkExitConditions(
-    position: TradePosition,
-    currentPrice: number,
-    now: Date
-  ): "TAKE_PROFIT" | "STOP_LOSS" | "TIME_LIMIT" | null {
-    // Check take profit
-    if (currentPrice >= position.takeProfitTarget) {
-      return "TAKE_PROFIT";
-    }
-
-    // Check stop loss
-    if (currentPrice <= position.stopLossTarget) {
-      return "STOP_LOSS";
-    }
-
-    // Check time limit
-    if (now >= position.maxHoldTime) {
-      return "TIME_LIMIT";
-    }
-
-    return null;
-  }
+  // NOTE: a private checkExitConditions() helper used to live here. It was unreachable (no
+  // caller) and referenced position.takeProfitTarget, a field that does not exist on
+  // TradePosition since exits moved to the ladder model, so any future caller would have
+  // silently compared against undefined. Removed rather than left as a trap.
 
   private async closePosition(
     coinAddress: string,
@@ -502,8 +510,11 @@ export class TradingBot {
     if (!position) return;
 
     // Calculate profit/loss
+    // NOTE: `originalAmount` is the position size recorded at entry. The previous code read
+    // `position.entryAmount`, a field that does not exist on TradePosition, which made this
+    // method throw a TypeError at runtime (reachable through closeAllPositions()).
     const profitLoss = ((exitPrice - position.entryPrice) / position.entryPrice) * 100;
-    const profitLossETH = (exitPrice - position.entryPrice) * position.entryAmount;
+    const profitLossETH = (exitPrice - position.entryPrice) * position.originalAmount;
 
     // Update position
     position.isActive = false;
@@ -534,8 +545,21 @@ export class TradingBot {
       log.warn(`   🔄 Executing REAL sell order for ${position.coinSymbol}...`);
       log.warn(`   ⚠️  SELLING REAL TOKENS FOR REAL MONEY!`);
       
-      // Execute actual sell transaction
-      const tokenAmount = BigInt(Math.floor(parseFloat(position.entryAmount.toString()) / position.entryPrice * 1e18)); // Convert to token units
+      // Execute actual sell transaction.
+      // `currentAmount` (not the original position size) is used because ladder levels may
+      // already have sold part of the position; requesting the original size would ask the
+      // router to move more tokens than the wallet still holds and revert, wasting gas.
+      // The Number -> BigInt conversion is guarded because a non-finite intermediate value
+      // (e.g. entryPrice of 0) would otherwise make BigInt() throw a RangeError here.
+      const rawTokenUnits = Math.floor(position.currentAmount / position.entryPrice * 1e18);
+
+      if (!Number.isFinite(rawTokenUnits) || rawTokenUnits <= 0) {
+        log.error(`   ❌ Refusing to sell ${position.coinSymbol}: computed token amount is invalid (${rawTokenUnits})`);
+        log.error(`   🚨 Manual intervention may be required!`);
+        return;
+      }
+
+      const tokenAmount = BigInt(rawTokenUnits);
       
       const sellResult = await this.dexService.sellToken(
         position.coinAddress as Address,
@@ -595,10 +619,11 @@ export class TradingBot {
     if (!this.config.simulationMode) return;
 
     const stats = this.getStats();
-    const totalSimulatedValue = this.positionHistory.reduce((sum, p) => sum + p.entryAmount, 0);
+    // Uses `originalAmount`: the non-existent `entryAmount` field made this summary throw.
+    const totalSimulatedValue = this.positionHistory.reduce((sum, p) => sum + p.originalAmount, 0);
     const totalSimulatedProfitETH = this.positionHistory.reduce((sum, p) => {
       if (p.profitLoss && p.exitPrice) {
-        return sum + ((p.exitPrice - p.entryPrice) * p.entryAmount);
+        return sum + ((p.exitPrice - p.entryPrice) * p.originalAmount);
       }
       return sum;
     }, 0);
@@ -625,7 +650,12 @@ export class TradingBot {
     if (this.activePositions.size > 0) {
       log.info(`\n📋 Active Simulated Positions (${this.activePositions.size}):`);
       for (const position of this.activePositions.values()) {
-        const currentPrice = this.simulateCurrentPrice(position);
+        // Reports against the most recently observed price instead of calling the
+        // non-existent this.simulateCurrentPrice(), which threw a TypeError and aborted the
+        // whole report. Falls back to the entry price when no price has been sampled yet,
+        // so the report stays synchronous and issues no network calls.
+        const currentPrice = this.priceService
+          .getPriceChange(position.coinAddress as Address, 60)?.currentPrice ?? position.entryPrice;
         const unrealizedPL = ((currentPrice - position.entryPrice) / position.entryPrice) * 100;
         log.info(`   ${position.coinSymbol}: ${unrealizedPL.toFixed(2)}% P&L (Score: ${position.ethosScore})`);
       }
