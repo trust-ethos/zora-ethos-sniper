@@ -214,7 +214,9 @@ export class ZoraListener {
       // Enhanced event analysis for debugging timing issues
       const currentTime = Math.floor(Date.now() / 1000);
       const eventAge = currentTime - eventTimestamp;
-      const blockAge = Number(currentBlock - event.blockNumber);
+      // NOTE: `blockAge` is already computed above from the same values (Filter 2).
+      // Re-declaring it with `const` in the same scope is a SyntaxError that made this
+      // whole module fail to load, so the value is reused instead of redeclared.
 
       log.warn(`🔍 EVENT ANALYSIS:`);
       log.warn(`   Token: ${event.coin}`);
